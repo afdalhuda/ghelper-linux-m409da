@@ -1,0 +1,155 @@
+name: PR Comment
+
+on:
+  workflow_run:
+    workflows: ["PR Build"]
+    types: [completed]
+
+permissions:
+  pull-requests: write
+  actions: read
+
+jobs:
+  comment:
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download PR metadata
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-meta
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read PR metadata
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          pr_number=$(sed -n '1p' pr-meta.txt)
+          head_sha=$(sed -n '2p' pr-meta.txt)
+          if ! [[ "$pr_number" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR number: $pr_number"
+            exit 1
+          fi
+          if ! [[ "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid SHA: $head_sha"
+            exit 1
+          fi
+          pr_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr_number" --jq .head.sha)
+          if [[ "$head_sha" != "$RUN_SHA" || "$pr_sha" != "$RUN_SHA" ]]; then
+            echo "::error::PR #$pr_number head $pr_sha does not match built commit $RUN_SHA"
+            exit 1
+          fi
+          echo "pr_number=$pr_number" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$head_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bundle artifacts
+        run: |
+          mkdir -p bundle
+          cp artifacts/ghelper/ghelper                       bundle/
+          cp artifacts/appimage/GHelper-x86_64.AppImage      bundle/
+          chmod +x bundle/ghelper bundle/GHelper-x86_64.AppImage
+
+      - name: Upload combined artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: g-helper-linux-pr-${{ steps.meta.outputs.pr_number }}
+          path: bundle/
+          retention-days: 7
+
+      - name: Post or update PR comment
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.meta.outputs.pr_number }}
+          HEAD_SHA: ${{ steps.meta.outputs.head_sha }}
+          BUILD_RUN_ID: ${{ github.event.workflow_run.id }}
+        with:
+          script: |
+            const prNum = parseInt(process.env.PR_NUMBER, 10);
+            const sha = process.env.HEAD_SHA.substring(0, 7);
+            const version = `0.0.0-pr.${prNum}.${sha}`;
+            const runId = process.env.BUILD_RUN_ID;
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${runId}`;
+
+            const nightlyBase = `https://nightly.link/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const zipName = `g-helper-linux-pr-${prNum}`;
+
+            const marker = '<!-- pr-build-artifacts -->';
+            const body = [
+              marker,
+              `### Build Artifacts`,
+              '',
+              `Built from commit \`${sha}\` — version \`${version}\``,
+              '',
+              `**[Download ${zipName}.zip](${nightlyBase}/${zipName}.zip)**`,
+              '',
+              `> [View on GitHub Actions](${runUrl}) (requires login)`,
+              '',
+              '---',
+              '',
+              '**Contents:**',
+              '',
+              '| File | Description |',
+              '|------|-------------|',
+              '| `GHelper-x86_64.AppImage` | All-in-one AppImage (easiest to run) |',
+              '| `ghelper` | Native AOT binary (self-contained, native libs embedded) |',
+              '',
+              '---',
+              '',
+              '**Quick test (download + extract):**',
+              '```bash',
+              `wget ${nightlyBase}/${zipName}.zip && unzip ${zipName}.zip -d ${zipName} && cd ${zipName}`,
+              '```',
+              '',
+              '**Option A — AppImage (easiest):**',
+              '```bash',
+              'chmod +x GHelper-x86_64.AppImage',
+              './GHelper-x86_64.AppImage',
+              '```',
+              '',
+              '**Option B — Native binary:**',
+              '```bash',
+              'chmod +x ghelper',
+              './ghelper',
+              '```',
+              '',
+              `> Artifacts expire in 7 days.`,
+            ].join('\n');
+
+            // Find existing comment to update
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: prNum,
+            });
+
+            const existing = comments.find(c => c.body.includes(marker));
+
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+              console.log(`Updated comment ${existing.id}`);
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: prNum,
+                body,
+              });
+              console.log('Created new comment');
+            }

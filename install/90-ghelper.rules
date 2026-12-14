@@ -1,0 +1,346 @@
+# G-Helper Linux udev rules for non-root access to hardware controls
+# Install: sudo cp 90-ghelper.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules
+# Version: VERSION_PLACEHOLDER
+#
+# The file is organised in #@section blocks. The in-app installer writes a
+# filtered copy that only contains the blocks relevant to this machine
+# (universal + uinput + peripherals always; asus / lenovo / numberpad by
+# hardware; compat0666 only when the "udev_0666_fallback" config is set).
+# A plain `cp` of this file (install-local.sh) installs everything including
+# compat0666, which restores the historical world-writable uinput/i2c modes
+# so script installs keep working on distros with broken logind seats.
+
+#@section universal
+
+# ── Battery charge limit ──
+SUBSYSTEM=="power_supply", ATTR{type}=="Battery", \
+  RUN+="/bin/sh -c '[ ! -f $sys$devpath/charge_control_end_threshold ] || chmod 0666 $sys$devpath/charge_control_end_threshold'"
+
+# ── CPU boost ──
+# Intel (module trigger — works when intel_pstate is a loadable module)
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="intel_pstate", \
+  RUN+="/bin/sh -c '[ ! -f /sys/devices/system/cpu/intel_pstate/no_turbo ] || chmod 0666 /sys/devices/system/cpu/intel_pstate/no_turbo'"
+
+# AMD / generic cpufreq (module trigger)
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="acpi_cpufreq", \
+  RUN+="/bin/sh -c '[ ! -f /sys/devices/system/cpu/cpufreq/boost ] || chmod 0666 /sys/devices/system/cpu/cpufreq/boost'"
+
+# CPU device trigger — catches built-in drivers (intel_pstate, amd_pstate) that don't
+# fire module events. Also sets platform_profile permissions.
+SUBSYSTEM=="cpu", ACTION=="add", \
+  RUN+="/bin/sh -c '[ ! -f /sys/devices/system/cpu/intel_pstate/no_turbo ] || chmod 0666 /sys/devices/system/cpu/intel_pstate/no_turbo; [ ! -f /sys/devices/system/cpu/cpufreq/boost ] || chmod 0666 /sys/devices/system/cpu/cpufreq/boost; [ ! -f /sys/firmware/acpi/platform_profile ] || chmod 0666 /sys/firmware/acpi/platform_profile'"
+
+# ── ACPI platform profile ──
+# Allow non-root to set platform profile (balanced/performance/low-power)
+ACTION=="add|change", SUBSYSTEM=="acpi", \
+  RUN+="/bin/sh -c '[ ! -f /sys/firmware/acpi/platform_profile ] || chmod 0666 /sys/firmware/acpi/platform_profile'"
+
+# ── Backlight ──
+SUBSYSTEM=="backlight", ACTION=="add", \
+  RUN+="/bin/chmod 0666 /sys%p/brightness"
+# Fallback: chmod by class path (fires even if device existed before rule load)
+SUBSYSTEM=="backlight", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/backlight/%k/brightness 2>/dev/null || true'"
+
+# ── AMD GPU power/clock control ──
+SUBSYSTEM=="pci", DRIVERS=="amdgpu", \
+  RUN+="/bin/sh -c 'D=/sys%p; for n in pp_od_clk_voltage power_dpm_force_performance_level pp_dpm_sclk pp_dpm_mclk pp_power_profile_mode; do [ ! -e $$D/$$n ] || chmod 0666 $$D/$$n; done; for c in $$D/hwmon/hwmon*/power1_cap; do [ ! -e $$c ] || chmod 0666 $$c; done'"
+KERNEL=="hwmon*", SUBSYSTEM=="hwmon", ATTR{name}=="amdgpu", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys%p/power1_cap 2>/dev/null || true'"
+
+# ── PCIe ASPM policy ──
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="pcie_aspm", \
+  RUN+="/bin/sh -c '[ ! -f /sys/module/pcie_aspm/parameters/policy ] || chmod 0666 /sys/module/pcie_aspm/parameters/policy'"
+
+# ── ryzen_smu (Curve Optimizer undervolting) ──
+# Only rsmu_cmd, mp1_smu_cmd and smu_args need write access for sending CO commands.
+# Other attributes (codename, version, pm_table, …) remain read-only.
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="ryzen_smu", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/kernel/ryzen_smu_drv/rsmu_cmd /sys/kernel/ryzen_smu_drv/mp1_smu_cmd /sys/kernel/ryzen_smu_drv/smu_args 2>/dev/null || true'"
+
+# Fallback via CPU device tree — module events don't re-fire on `udevadm trigger`
+# (installer path), so the rule above can miss on fresh install if ryzen_smu was
+# loaded at boot. CPU events fire on trigger (unlike module events); add|change
+# covers both boot-time add and the default `change` action trigger sends.
+SUBSYSTEM=="cpu", KERNEL=="cpu0", ACTION=="add|change", \
+  RUN+="/bin/sh -c '[ ! -f /sys/kernel/ryzen_smu_drv/smu_args ] || chmod 0666 /sys/kernel/ryzen_smu_drv/rsmu_cmd /sys/kernel/ryzen_smu_drv/mp1_smu_cmd /sys/kernel/ryzen_smu_drv/smu_args 2>/dev/null || true'"
+
+# ── CPU online/offline (core toggling) ──
+SUBSYSTEM=="cpu", ACTION=="add", \
+  RUN+="/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/online; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# ── CPU energy_performance_preference (per-mode EPP) ──
+# cpufreq policy dirs appear after the cpu add event on some kernels, so also
+# trigger on cpu0 change (fired by `udevadm trigger` during install).
+SUBSYSTEM=="cpu", KERNEL=="cpu0", ACTION=="add|change", \
+  RUN+="/bin/sh -c 'for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+#@section uinput
+
+# uinput (virtual input devices)
+# Needed by the FN-Lock remapper, the NumberPad driver and the on-screen
+# keyboard. uaccess grants the seated user an ACL; the input-group 0660 is
+# the fallback for setups without logind seats (the installer adds the
+# invoking user to "input"). The historical world-writable mode lives in
+# the compat0666 section below.
+KERNEL=="uinput", OPTIONS+="static_node=uinput", TAG+="uaccess", GROUP="input", MODE="0660"
+
+#@section numberpad
+
+# ── NumberPad (ASUS illuminated touchpad) ──
+# The in-app NumberPad driver needs:
+#   * the touchpad hidraw node - to send the LED commands (HID feature report)
+#   * /dev/i2c-*  - the LED-control packet when hidraw fails
+#                   (requires the i2c-dev kernel module)
+#   * /dev/uinput - to create the virtual keyboard that emits KEY_KP* codes
+SUBSYSTEM=="hidraw", KERNELS=="i2c-ASUE*|i2c-ASUP*|i2c-ASUF*|i2c-ASCF*|i2c-ASCP*|i2c-ELAN1*", TAG+="uaccess", GROUP="input", MODE="0660"
+SUBSYSTEM=="i2c-dev", TAG+="uaccess", GROUP="input", MODE="0660"
+
+# The touchpad evdev node is opened read/write so the driver can grab it
+# while the illuminated NumberPad is active.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ASUE* Touchpad", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ASUP* Touchpad", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ASUF* Touchpad", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ASCF* Touchpad", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ASCP* Touchpad", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="ELAN* Touchpad", MODE="0666"
+
+#@section asus
+
+# ── asus-nb-wmi platform device ──
+# Performance modes, power limits, panel overdrive, etc.
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{throttle_thermal_policy}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/throttle_thermal_policy"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{panel_od}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/panel_od"
+
+# PPT power limits (kernel 6.2+)
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{ppt_pl1_spl}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/ppt_pl1_spl"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{ppt_pl2_sppt}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/ppt_pl2_sppt"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{ppt_fppt}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/ppt_fppt"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{nv_dynamic_boost}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/nv_dynamic_boost"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{nv_temp_target}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/nv_temp_target"
+
+# Additional PPT power limits (less common, but present on some models)
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{ppt_apu_sppt}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/ppt_apu_sppt"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{ppt_platform_sppt}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/ppt_platform_sppt"
+
+# Fallback: batch-chmod ALL PPT attributes when asus-nb-wmi appears.
+# The ATTR{...}!="" condition above can miss attributes that appear slightly after the
+# platform device (timing race on dual-backend kernels with asus-armoury loaded).
+# This shell fallback catches any that were missed by the per-attribute rules.
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  RUN+="/bin/sh -c 'for attr in ppt_pl1_spl ppt_pl2_sppt ppt_fppt ppt_apu_sppt ppt_platform_sppt nv_dynamic_boost nv_temp_target; do [ ! -f /sys/devices/platform/asus-nb-wmi/$$attr ] || chmod 0666 /sys/devices/platform/asus-nb-wmi/$$attr; done'"
+
+# eGPU and boot sound
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{egpu_enable}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/egpu_enable"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{egpu_connected}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/egpu_connected"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{boot_sound}!="", \
+  RUN+="/bin/chmod 0666 /sys/devices/platform/asus-nb-wmi/boot_sound"
+
+# platform_profile + CPU boost — also triggered via asus-nb-wmi since
+# dedicated module/cpu/acpi triggers are unreliable on some distros
+# (Bazzite/Fedora Atomic: intel_pstate built-in, CPU add fires too early).
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  RUN+="/bin/sh -c '[ ! -f /sys/firmware/acpi/platform_profile ] || chmod 0666 /sys/firmware/acpi/platform_profile'"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  RUN+="/bin/sh -c '[ ! -f /sys/devices/system/cpu/intel_pstate/no_turbo ] || chmod 0666 /sys/devices/system/cpu/intel_pstate/no_turbo; [ ! -f /sys/devices/system/cpu/cpufreq/boost ] || chmod 0666 /sys/devices/system/cpu/cpufreq/boost'"
+
+# ── asus-nb-wmi bus device ──
+# GPU Eco mode, MUX switch, Mini LED
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{dgpu_disable}!="", \
+  RUN+="/bin/chmod 0666 /sys/bus/platform/devices/asus-nb-wmi/dgpu_disable"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{gpu_mux_mode}!="", \
+  RUN+="/bin/chmod 0666 /sys/bus/platform/devices/asus-nb-wmi/gpu_mux_mode"
+
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  ATTR{mini_led_mode}!="", \
+  RUN+="/bin/chmod 0666 /sys/bus/platform/devices/asus-nb-wmi/mini_led_mode"
+
+# PCI bus rescan — needed after dgpu_disable=0 (Eco→Standard) to re-enumerate dGPU
+SUBSYSTEM=="platform", DRIVER=="asus-nb-wmi", \
+  RUN+="/bin/chmod 0666 /sys/bus/pci/rescan"
+
+SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight*", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/leds/%k/brightness 2>/dev/null || true'"
+
+SUBSYSTEM=="leds", KERNEL=="asus::lightbar", \
+  RUN+="/bin/chmod 0666 /sys/class/leds/asus::lightbar/brightness"
+
+# XG Mobile dock ring. Name suffix varies by dock firmware, hence the glob.
+# This is the fallback used when the dock's hidraw node is unavailable.
+SUBSYSTEM=="leds", KERNEL=="asus:xgm*", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/leds/%k/brightness 2>/dev/null || true'"
+
+SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight*", \
+  ATTR{multi_intensity}!="", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/leds/%k/multi_intensity 2>/dev/null || true'"
+
+SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight*", \
+  RUN+="/bin/sh -c '[ ! -f /sys/class/leds/%k/kbd_rgb_mode ] || chmod 0666 /sys/class/leds/%k/kbd_rgb_mode'"
+
+SUBSYSTEM=="leds", KERNEL=="asus::kbd_backlight*", \
+  RUN+="/bin/sh -c '[ ! -f /sys/class/leds/%k/kbd_rgb_state ] || chmod 0666 /sys/class/leds/%k/kbd_rgb_state'"
+
+# ── Fan curves (hwmon) ──
+# The asus_nb_wmi hwmon exposes pwm auto_point files for fan curve control.
+# We make them writable for non-root users.
+SUBSYSTEM=="hwmon", ATTR{name}=="asus_nb_wmi", \
+  RUN+="/bin/sh -c 'for f in /sys/class/hwmon/%k/pwm*_auto_point*; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+SUBSYSTEM=="hwmon", ATTR{name}=="asus_nb_wmi", \
+  RUN+="/bin/sh -c 'for f in /sys/class/hwmon/%k/pwm*_enable; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# ── Fan curves (asus_custom_fan_curve hwmon, newer kernels) ──
+SUBSYSTEM=="hwmon", ATTR{name}=="asus_custom_fan_curve", \
+  RUN+="/bin/sh -c 'for f in /sys/class/hwmon/%k/pwm*_auto_point*; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+SUBSYSTEM=="hwmon", ATTR{name}=="asus_custom_fan_curve", \
+  RUN+="/bin/sh -c 'for f in /sys/class/hwmon/%k/pwm*_enable; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# ── ASUS input devices (hotkeys) ──
+# Grant read access to event devices so non-root can receive Fn-key events.
+# MODE=0666 is used instead of TAG+="uaccess" because uaccess relies on
+# systemd-logind seat detection which is unreliable on Fedora Atomic/Bazzite.
+SUBSYSTEM=="input", ATTRS{name}=="Asus WMI hotkeys", MODE="0666"
+# USB ASUS HID input devices — covers "Asus Keyboard", "ITE Tech. Inc. ITE Device(8910)", etc.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="0b05", MODE="0666"
+
+# ── ASUS HID devices (AURA RGB keyboard control) ──
+# Grant read/write access to ASUS HID raw devices for non-root AURA control.
+# USB-HID: match via USB parent's idVendor attribute
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0b05", MODE="0666"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0b05", MODE="0666"
+# I2C-HID: ASUS keyboards connected via I2C (e.g., FA608PP: ITE51368:00 0B05:19B6)
+# have no USB parent, so ATTRS{idVendor} won't match. Match via the HID device
+# uevent which contains the vendor ID in HID_ID field.
+SUBSYSTEM=="hidraw", ACTION=="add", \
+  RUN+="/bin/sh -c '! grep -q 00000B05 /sys%p/device/uevent 2>/dev/null || chmod 0666 /dev/%k'"
+
+# ── ASUS firmware-attributes (asus-armoury, kernel 6.8+) ──
+# On newer kernels, ASUS WMI attributes move to firmware-attributes.
+# chmod all current_value files under the asus-armoury attributes dir.
+ACTION=="add|change", SUBSYSTEM=="firmware-attributes", \
+  RUN+="/bin/sh -c 'for f in /sys/class/firmware-attributes/asus-armoury/attributes/*/current_value; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# Trigger on asus_armoury module load — the firmware-attributes subsystem event above
+# may fire before all attribute files are populated (race on fast kernels like CachyOS).
+# This module trigger provides a second chance with a brief delay.
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="asus_armoury", \
+  RUN+="/bin/sh -c 'sleep 1; for f in /sys/class/firmware-attributes/asus-armoury/attributes/*/current_value; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+#@section lenovo
+
+# ── Lenovo (mainline kernel: ideapad-laptop + lenovo-wmi-*) ──
+# ideapad-laptop platform device (ACPI VPC2004): performance fallback,
+# battery conservation, fn-lock, always-on USB, camera
+ACTION=="add|change", SUBSYSTEM=="platform", DRIVER=="ideapad_acpi", \
+  RUN+="/bin/sh -c 'for f in fan_mode conservation_mode fn_lock usb_charging camera_power touchpad; do [ ! -f $sys$devpath/$$f ] || chmod 0666 $sys$devpath/$$f; done'"
+
+# platform_profile + CPU boost on Lenovo - same trigger pattern as the
+# asus-nb-wmi rule above, bound to ideapad_acpi which all consumer Lenovo
+# laptops (IdeaPad/Legion/LOQ/Yoga) expose
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi", \
+  RUN+="/bin/sh -c '[ ! -f /sys/firmware/acpi/platform_profile ] || chmod 0666 /sys/firmware/acpi/platform_profile'"
+
+SUBSYSTEM=="platform", DRIVER=="ideapad_acpi", \
+  RUN+="/bin/sh -c '[ ! -f /sys/devices/system/cpu/intel_pstate/no_turbo ] || chmod 0666 /sys/devices/system/cpu/intel_pstate/no_turbo; [ ! -f /sys/devices/system/cpu/cpufreq/boost ] || chmod 0666 /sys/devices/system/cpu/cpufreq/boost'"
+
+# lenovo-wmi-gamezone provides platform_profile on modern Legion/LOQ;
+# module event as fallback trigger when ideapad binds before the profile
+# provider registers
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="lenovo_wmi_gamezone", \
+  RUN+="/bin/sh -c 'sleep 1; [ ! -f /sys/firmware/acpi/platform_profile ] || chmod 0666 /sys/firmware/acpi/platform_profile'"
+
+# Lenovo keyboard backlight LED (platform::kbd_backlight)
+SUBSYSTEM=="leds", KERNEL=="platform::kbd_backlight*", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/leds/%k/brightness /sys/class/leds/%k/trigger 2>/dev/null || true'"
+
+# lenovo-wmi-other firmware-attributes (PPT power limit tunables)
+ACTION=="add|change", SUBSYSTEM=="firmware-attributes", KERNEL=="lenovo-wmi-other*", \
+  RUN+="/bin/sh -c 'for f in $sys$devpath/attributes/*/current_value; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# Second chance on module load - attribute files can appear after the
+# subsystem event (same race as asus_armoury above)
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="lenovo_wmi_other", \
+  RUN+="/bin/sh -c 'sleep 1; for f in /sys/class/firmware-attributes/lenovo-wmi-other*/attributes/*/current_value; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# ideapad battery extension (charge_types: Standard / Fast / Long_Life)
+SUBSYSTEM=="power_supply", ATTR{type}=="Battery", \
+  RUN+="/bin/sh -c '[ ! -f $sys$devpath/charge_types ] || chmod 0666 $sys$devpath/charge_types'"
+
+# lenovo_wmi_other hwmon: manual fan target RPM (kernel 7.0+).
+# fanN_target is RW (0 = auto); min/max/div stay read-only.
+SUBSYSTEM=="hwmon", ATTR{name}=="lenovo_wmi_other", \
+  RUN+="/bin/sh -c 'for f in $sys$devpath/fan*_target; do [ ! -f \"$$f\" ] || chmod 0666 \"$$f\"; done'"
+
+# Second chance on module load - hwmon channels can appear after the
+# subsystem event (same race pattern as the firmware-attributes rules)
+ACTION=="add|change", SUBSYSTEM=="module", KERNEL=="lenovo_wmi_other", \
+  RUN+="/bin/sh -c 'sleep 1; for d in /sys/class/hwmon/hwmon*; do ! grep -q lenovo_wmi_other \"$$d/name\" 2>/dev/null || chmod 0666 \"$$d\"/fan*_target 2>/dev/null || true; done'"
+
+# Lenovo 4-zone / Spectrum RGB keyboards: ITE USB HID (VID 0x048D).
+# Same access pattern as the ASUS 0b05 rule above.
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="048d", MODE="0666"
+
+# Lenovo extra-button input devices (Novo button, refresh-rate key, camera
+# lens cover switch) - the app's evdev reader needs read access.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Ideapad extra buttons", MODE="0666"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="Lenovo WMI Camera Button", MODE="0666"
+
+# Lenovo status LEDs the app may drive (fnlock sync; micmute/mute via
+# lenovo-wmi-hotkey-utilities, kernel 6.14+)
+SUBSYSTEM=="leds", KERNEL=="platform::fnlock|platform::micmute|platform::mute", \
+  RUN+="/bin/sh -c 'chmod 0666 /sys/class/leds/%k/brightness 2>/dev/null || true'"
+
+#@section peripherals
+
+# ── Logitech HID++ peripherals (mice, receivers) ──
+# USB-connected Logitech receivers and devices (VID 046d)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0666"
+# Bluetooth-connected Logitech devices (bus type 0005 = BT, VID 046D).
+# BT HID devices have no USB parent, so ATTRS{idVendor} won't match.
+# Match via KERNELS which includes the HID_ID "bus:vid:pid" path component.
+SUBSYSTEM=="hidraw", KERNELS=="0005:046D:*", MODE="0666"
+
+#@section compat0666
+
+# Compatibility: historical world-writable device nodes.
+# Overrides the uaccess/0660 rules above (later rules win). Installed by
+# plain-copy script installs, and by the app only when the config key
+# "udev_0666_fallback" is set (distros where logind seat/uaccess is broken).
+KERNEL=="uinput", OPTIONS+="static_node=uinput", MODE="0666"
+SUBSYSTEM=="i2c-dev", MODE="0666"

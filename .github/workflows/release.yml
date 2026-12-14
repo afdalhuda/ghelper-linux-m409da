@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    # Allow manual trigger from GitHub Actions UI
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Compute version
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      new_version: ${{ steps.version.outputs.new_version }}
+      prev_version: ${{ steps.version.outputs.prev_version }}
+    steps:
+      - name: Get latest release version from GitHub API
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Use GitHub API to get the latest release
+          # gh release view exits non-zero if no releases exist
+          LATEST_RELEASE=""
+          if gh release view --repo ${{ github.repository }} --json tagName -q '.tagName' > /tmp/latest_tag 2>/dev/null; then
+            LATEST_RELEASE=$(cat /tmp/latest_tag)
+          fi
+          echo "Latest release: '${LATEST_RELEASE}'"
+          echo "prev_version=${LATEST_RELEASE}" >> $GITHUB_OUTPUT
+
+          if [ -z "$LATEST_RELEASE" ] || ! echo "$LATEST_RELEASE" | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+$'; then
+            NEW_VERSION="v1.0.0"
+          else
+            VERSION=${LATEST_RELEASE#v}
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+            NEW_PATCH=$((PATCH + 1))
+            NEW_VERSION="v${MAJOR}.${MINOR}.${NEW_PATCH}"
+          fi
+          echo "New version: $NEW_VERSION"
+          echo "new_version=${NEW_VERSION}" >> $GITHUB_OUTPUT
+
+  build:
+    name: Build
+    needs: [version]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Stamp version in .csproj and udev rules
+        run: |
+          VERSION=${{ needs.version.outputs.new_version }}
+          VERSION=${VERSION#v}
+          sed -i "s|<Version>.*</Version>|<Version>${VERSION}</Version>|" src/GHelper.Linux.csproj
+          sed -i "s/VERSION_PLACEHOLDER/${VERSION}/" install/90-ghelper.rules
+          grep "<Version>" src/GHelper.Linux.csproj
+          grep "# Version:" install/90-ghelper.rules
+
+      - name: Stamp report endpoint
+        if: github.repository == 'utajum/g-helper-linux'
+        env:
+          REPORT_URL: https://g-helper-linux.elevatech.xyz/api/report
+        run: |
+          sed -i "s|DefaultEndpoint = \"\";|DefaultEndpoint = \"$REPORT_URL\";|" src/Helpers/BugReport.cs
+          grep -qF "DefaultEndpoint = \"$REPORT_URL\";" src/Helpers/BugReport.cs
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0'
+
+      - name: Install Native AOT dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang zlib1g-dev libwayland-dev libpipewire-0.3-dev pkg-config
+
+      - name: Build
+        run: ./build.sh
+
+      - name: Verify embedded resources
+        run: ./scripts/verify-embedded.sh
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ghelper
+          path: dist/ghelper
+
+  appimage:
+    name: AppImage
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download binary artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ghelper
+          path: dist
+
+      - name: Install libfuse2
+        run: sudo apt-get update && sudo apt-get install -y libfuse2
+
+      - name: Build AppImage
+        run: ./build-appimage.sh
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appimage
+          path: GHelper-x86_64.AppImage
+
+  release:
+    name: Publish release
+    needs: [version, build, appimage]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Generate changelog from commits
+        id: changelog
+        run: |
+          PREV_TAG="${{ needs.version.outputs.prev_version }}"
+          if [ -n "$PREV_TAG" ]; then
+            CHANGELOG=$(git log ${PREV_TAG}..HEAD --pretty=format:"- %s" --no-merges | grep -iv '\[skip ci\]' || true)
+          else
+            CHANGELOG=$(git log --pretty=format:"- %s" --no-merges -20 | grep -iv '\[skip ci\]' || true)
+          fi
+          echo "changelog<<EOF" >> $GITHUB_OUTPUT
+          echo "$CHANGELOG" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+
+      - name: Prepare release files
+        run: |
+          mkdir -p release
+          cp artifacts/ghelper/ghelper release/
+          cp artifacts/appimage/GHelper-x86_64.AppImage release/
+          chmod +x release/ghelper
+          chmod +x release/GHelper-x86_64.AppImage
+          ls -la release/
+
+      - name: Create Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ needs.version.outputs.new_version }}
+          name: Release ${{ needs.version.outputs.new_version }}
+          body: |
+            ## G-Helper Linux ${{ needs.version.outputs.new_version }}
+
+            ![ghelper Downloads](https://img.shields.io/github/downloads/utajum/g-helper-linux/${{ needs.version.outputs.new_version }}/ghelper?style=flat-square&label=ghelper%20downloads)
+            ![AppImage Downloads](https://img.shields.io/github/downloads/utajum/g-helper-linux/${{ needs.version.outputs.new_version }}/GHelper-x86_64.AppImage?style=flat-square&label=appimage%20downloads)
+
+            G-Helper Linux is maintained by one developer. Donations pay for development time and hosting. Any amount helps: [Support G-Helper Linux](https://buymeacoffee.com/utajum)
+
+            ### Commits
+            ${{ steps.changelog.outputs.changelog }}
+
+            ### Quick Install
+
+            ```bash
+            curl -sL https://raw.githubusercontent.com/${{ github.repository }}/master/install/install.sh | sudo bash
+            ```
+
+            ### Quick Uninstall
+
+            ```bash
+            curl -sL https://raw.githubusercontent.com/${{ github.repository }}/master/install/install.sh | sudo bash -s -- --uninstall
+            ```
+
+            Removes system files. User config in `~/.config/ghelper` is preserved.
+
+            ### AppImage
+
+            Download `GHelper-x86_64.AppImage`, make it executable, and run:
+
+            ```bash
+            chmod +x GHelper-x86_64.AppImage
+            ./GHelper-x86_64.AppImage
+            ```
+
+            ### Manual Install
+
+            Download `ghelper`, make it executable, and run:
+
+            ```bash
+            chmod +x ghelper
+            ./ghelper
+            ```
+
+            ---
+            *Auto-generated release from commit ${{ github.sha }}*
+          files: |
+            release/ghelper
+            release/GHelper-x86_64.AppImage
+          generate_release_notes: true
